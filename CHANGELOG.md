@@ -2,6 +2,11 @@
 
 All notable project changes are recorded here. The README shows only the most recent entry.
 
+## 2026-12-29 - Recovery after a cold boot
+
+- Recheck persisted UTC retry deadlines after clock synchronization. Keep normal retry delays and the original broadcast safeguards.
+- Separate updates from initial setup and add field checks for storage, time, remote access and ingest.
+
 ## 2026-07-14 - OAuth-Blocked Recovery
 
 - Classified refresh-token `invalid_grant` responses and unusable token files as explicit OAuth authorization blocks instead of ambiguous retry failures.
