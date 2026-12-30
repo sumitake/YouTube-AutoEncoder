@@ -508,6 +508,120 @@ def test_persisted_future_cooldown_is_honored(load_script):
     assert supervisor.retry_cooldown_remaining(state, now=now + dt.timedelta(minutes=2)) == 0
 
 
+@pytest.mark.parametrize(
+    ("offsets", "expected_sleeps"),
+    [
+        ([-86400, 1], [30]),  # A stale boot clock synchronizes.
+        ([-12, -45, -15, 0], [12, 30, 15]),  # The clock moves back.
+        ([-42, -12, 0], [30, 12]),
+    ],
+)
+def test_supervisor_rechecks_utc_without_polling_helper(load_script, monkeypatch, offsets, expected_sleeps):
+    supervisor = load_script("youtube-autoencoder", "yta_boot_clock")
+    deadline = dt.datetime(2026, 7, 10, 12, tzinfo=dt.UTC)
+    state = {"retry_not_before": deadline.isoformat()}
+    # Another process can extend the deadline before the next attempt.
+    extended = {"retry_not_before": (deadline + dt.timedelta(seconds=10)).isoformat()}
+    states = iter([state, extended, {}])
+    reads = []
+    sleeps = []
+    times = iter(offsets + [5, 10])
+    remaining = supervisor.retry_cooldown_remaining
+
+    def read():
+        reads.append(len(sleeps))
+        return next(states)
+
+    def check(current):
+        if not current:
+            return 0
+        return remaining(current, now=deadline + dt.timedelta(seconds=next(times)))
+
+    def start(*, cached_state):
+        assert cached_state == {}
+        supervisor.stopping = True
+        return 0
+
+    monkeypatch.setattr(supervisor, "read_recovery_state", read)
+    monkeypatch.setattr(supervisor, "retry_cooldown_remaining", check)
+    monkeypatch.setattr(supervisor, "sleep_interruptibly", sleeps.append)
+    monkeypatch.setattr(supervisor, "oauth_token_fingerprint", lambda: None)
+    monkeypatch.setattr(supervisor, "run_once", start)
+    assert supervisor.supervisor_loop() == 0
+    assert sleeps == expected_sleeps + [5]
+    assert reads == [0, len(expected_sleeps), len(sleeps)]
+
+
+def test_stop_during_persisted_cooldown(load_script, monkeypatch):
+    supervisor = load_script("youtube-autoencoder", "yta_stop_cooldown")
+    state = {"retry_not_before": "9999-01-01T00:00:00Z"}
+    sleeps = []
+
+    def stop(duration):
+        sleeps.append(duration)
+        supervisor.stopping = True
+
+    monkeypatch.setattr(supervisor, "read_recovery_state", lambda: state)
+    monkeypatch.setattr(supervisor.time, "sleep", stop)
+    monkeypatch.setattr(supervisor, "run_once", lambda **_: pytest.fail("starting during shutdown"))
+    assert supervisor.supervisor_loop() == 0
+    assert sleeps == [1]
+
+
+def test_sleep_never_passes_a_negative_interval(load_script, monkeypatch):
+    supervisor = load_script("youtube-autoencoder", "yta_sleep_boundary")
+    ticks = iter([0, 0.999, 1.001, 1.002])
+    sleeps = []
+    monkeypatch.setattr(supervisor.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(supervisor.time, "sleep", sleeps.append)
+    supervisor.sleep_interruptibly(1)
+    assert sleeps == pytest.approx([0.001])
+
+
+@pytest.mark.parametrize("interval", [-1, 0])
+def test_nonpositive_wait_returns_immediately(load_script, monkeypatch, interval):
+    supervisor = load_script("youtube-autoencoder", "yta_no_wait")
+    monkeypatch.setattr(supervisor.time, "sleep", lambda _: pytest.fail("unexpected sleep"))
+    supervisor.sleep_interruptibly(interval)
+
+
+def test_boot_clock_sync_with_real_wait_loop(load_script, monkeypatch):
+    supervisor = load_script("youtube-autoencoder", "yta_clock_sync")
+    monotonic = 0
+    wall = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
+    deadline = wall + dt.timedelta(days=1)
+    remaining = supervisor.retry_cooldown_remaining
+    state = {"retry_not_before": deadline.isoformat()}
+
+    def sleep(seconds):
+        nonlocal monotonic, wall
+        monotonic += seconds
+        assert monotonic <= 30
+        wall = deadline
+
+    def start(*, cached_state):
+        assert cached_state is state
+        supervisor.stopping = True
+        return 0
+
+    monkeypatch.setattr(supervisor.time, "monotonic", lambda: monotonic)
+    monkeypatch.setattr(supervisor.time, "sleep", sleep)
+    monkeypatch.setattr(supervisor, "read_recovery_state", lambda: state)
+    monkeypatch.setattr(supervisor, "retry_cooldown_remaining", lambda value: remaining(value, now=wall))
+    monkeypatch.setattr(supervisor, "oauth_token_fingerprint", lambda: None)
+    monkeypatch.setattr(supervisor, "run_once", start)
+    assert supervisor.supervisor_loop() == 0
+    assert monotonic == 30
+
+
+def test_invalid_and_naive_persisted_dates(load_script):
+    supervisor = load_script("youtube-autoencoder", "yta_dates")
+    now = dt.datetime(2026, 7, 10, 12, tzinfo=dt.UTC)
+    assert supervisor.retry_cooldown_remaining({"retry_not_before": "bad"}, now=now) == 0
+    assert supervisor.retry_cooldown_remaining({"retry_not_before": []}, now=now) == 0
+    assert supervisor.retry_cooldown_remaining({"retry_not_before": "2026-07-10T12:01:00"}, now=now) == 60
+
+
 def test_classify_api_error_preserves_structured_retry_class(load_script):
     supervisor = load_script("youtube-autoencoder", "yta_classify_api")
     error = supervisor.ApiCommandError(

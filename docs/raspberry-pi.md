@@ -2,7 +2,86 @@
 
 These notes describe a low-overhead Raspberry Pi deployment for a dedicated streaming bridge.
 
+## Upgrade an existing encoder
+
+Use a maintenance window. Stop here if you do not know which account, service mode or configuration paths are in use. On an existing host, skip the fresh installation and authorization sections below.
+
+1. Record the service name, enablement and running states of the service and timer, overrides, installed version and last known event. Keep this record through rollback. Stop any running telemetry timer first, even if disabled at boot, and wait for its one-shot service to finish.
+
+   Check the encoder's retry history before stopping it. Use an account with journal access and keep the output private. Run `journalctl --list-boots`. For each retained boot through the current one, in order, substitute the listed 32-digit hexadecimal ID for `BOOT_ID`. Use the deployed unit name and, for a user service, its numeric account ID for that boot.
+
+   - For system mode, run `journalctl -b BOOT_ID -o short-monotonic -u youtube-autoencoder@encoder.service`.
+   - For retry messages from the user service, run `journalctl -b BOOT_ID -o short-monotonic _SYSTEMD_USER_UNIT=youtube-autoencoder.service _UID=NUMERIC_UID`.
+
+   Check back to the last time you confirmed that no retry was pending. The journal may be volatile, rotated or incomplete. If only the current boot appears or entries are missing, check independent records such as a maintenance log or the provider's retry deadline. Empty output alone cannot rule out a retry. If you cannot establish whether an earlier wait is still pending, defer the upgrade and restore the previous timer state.
+
+   - For `could not persist recovery cooldown` or `retry_not_before=not persisted`, allow the full `retry_in` interval from the failure message plus one second for rounding. Within the current boot, compare the resulting monotonic deadline with `python3 -c 'import time; print(time.monotonic())'`. Never compare monotonic readings across boots. For earlier boots, repeat the query with `--utc -o short-iso-precise` in place of `-o short-monotonic`. Use the failure time plus the interval only if both the recorded and current UTC are reliable.
+   - If you see `could not persist public-stream API cooldown`, check the following public-stream retry message. Its `retry_not_before` is a UTC timestamp even when the write failed. Verify that UTC was correct when the encoder computed it and is correct now. Wait until that deadline has passed.
+   - Wait through the latest applicable deadline, including across service restarts. Keep saved deadlines intact. If a gap in the logs, an incomplete message, a reboot or a clock change prevents you from confirming a pending deadline, defer the upgrade and restore the previous timer state. A server-supplied delay can exceed the normal backoff limit.
+
+   Stop the encoder, confirm its FFmpeg child exited and recheck the journal through shutdown. A retry can begin between the first check and the stop. For both upgrades and rollbacks, keep the encoder and timer stopped until any new waits above have elapsed and any state write failures are fixed. If a wait is unclear, keep them stopped while you verify the deadline. Check free space, mount options and write access to the configured state directory as the service account.
+
+   Secure a recoverable copy of the installed scripts, unit files and private data. Include the environment, any OBS profile, client credentials, token, instance ID, lifecycle state and custom locations. Encrypt the backup, keep it off the boot media and out of source control, and preserve ownership and private directory and file modes (`0700` and `0600`).
+2. Keep the same account, permissions, paths and unit overrides. Install the reviewed scripts together using the mode `0755` commands under [Install YouTube AutoEncoder](#install-youtube-autoencoder). Keep the existing paths if customized. Review unit changes separately. If you change or restore units, run `sudo systemctl daemon-reload` for system mode or `systemctl --user daemon-reload` for user mode.
+3. Restore the recorded boot and runtime states of the encoder first and the timer last. An upgrade alone does not require a reboot. Use the checks below that apply to this host. Expect a new boot ID only after a reboot, and check live ingest only if streaming was previously active. If the update fails, repeat the stop and drain sequence in step 1 before restoring scripts or units. Verify the earlier release understands the current state, including retry deadlines, before starting it. If unsure, keep the encoder and timer stopped for migration. Otherwise reload systemd if needed and recheck after restoring prior activation. Preserve current lifecycle state and tokens across rollback. Restoring stale state can lose a pending create or credential refresh.
+
+## Check a field unit after a boot
+
+Use an existing management connection. The [VSC-RemoteSSH health checks](https://github.com/sumitake/VSC-RemoteSSH/blob/main/docs/architecture-and-operations.md#health-checks) also work from the client when that relay is deployed. Substitute the actual service account. The example uses system mode. For user mode, run `systemctl --user show` from the service account’s login session against `youtube-autoencoder.service`. Check the corresponding telemetry timer if previously enabled. These commands inspect the host without reading the camera URL, token or FFmpeg arguments.
+
+```bash
+uname -r
+cat /proc/sys/kernel/random/boot_id
+findmnt -n -o FSTYPE,OPTIONS /
+df -P / /home /var
+df -Pi / /home /var
+timedatectl show -p NTPSynchronized
+date -u
+systemctl show -p LoadState -p UnitFileState -p ActiveState -p SubState -p NRestarts youtube-autoencoder@encoder.service
+```
+
+- After a reboot, compare the boot ID with the previous one. Confirm the expected kernel, a writable root, free blocks and inodes, and correct UTC. Check separate data mounts with `findmnt -T /home` and `findmnt -T /var` as applicable. Compare UTC with a trusted clock. If available, check `vcgencmd get_throttled` for power or thermal events. Check the supply and cabling under streaming load. A clean current reading cannot rule out an earlier power interruption.
+- When the supervisor loads a retry deadline from disk, it rechecks UTC at least every 30 seconds while waiting, then reloads state before retrying. For a newly scheduled retry, the first sleep uses a monotonic timer. The supervisor then reloads any saved UTC deadline. A backward clock adjustment can extend the total wait. Fix clock synchronization first. Do not delete state to force recovery.
+- Compare the service and timer with their recorded boot enablement and intended runtime state. Verify the remote shell after a cold boot. If the encoder should be running, check for a loaded, active service with a stable restart count. Verify healthy ingest, expected event identity and visibility, public playback when appropriate and no duplicate events in YouTube Studio. A running service can be waiting for a camera or authorization.
+- If the kernel panics before userspace, capture the exact message and call trace locally. The service and tunnel cannot start at that point. Image the unmounted media before repair. Check both partitions on a copy. Replace media with read errors. Use a tested high-endurance card or SSD, reliable power and clean shutdown. Keep a known-good spare offline and never start a clone alongside the original.
+
+## Measure writes to the boot media
+
+The encoder sends media to the ingest service and reads FFmpeg progress through a pipe. During normal streaming the supervisor checks progress in memory. Startup and recovery can write temporary API output, lock files, refreshed tokens and broadcast or retry state. Keep the durable writes that protect recovery after a power loss. Repeated encoder errors can also generate journal traffic. Optional telemetry stores samples and collector state when enabled.
+
+Identify the device backing the working files and any swap first. A swap file on the SD card and compressed RAM swap have different costs. Review the journal configuration including drop-ins and check where the running journal stores data. Disk usage alone cannot show its write rate.
+
+```bash
+findmnt -T /home
+findmnt -T /tmp
+lsblk -o NAME,TYPE,SIZE,MOUNTPOINTS
+swapon --show
+systemd-analyze cat-config systemd/journald.conf
+journalctl --disk-usage
+vmstat 5 12
+```
+
+Ignore the first data row of `vmstat` and look for sustained swap-out in `so`. For a system service, take two snapshots at least a minute apart. Substitute the whole device and account. Run as the service user to read its process counters when permitted.
+
+```bash
+device=mmcblk0
+unit=youtube-autoencoder@encoder.service
+date -u
+cat /proc/uptime
+cat /proc/sys/kernel/random/boot_id
+awk '{printf "writes=%s bytes_written=%.0f\n", $5, $7 * 512}' "/sys/class/block/$device/stat"
+systemctl show -p MainPID -p ExecMainStartTimestampMonotonic -p NRestarts "$unit"
+pid=$(systemctl show -p MainPID --value "$unit")
+if [ "${pid:-0}" -gt 0 ] && [ -r "/proc/$pid/io" ]; then
+  grep -E '^(write_bytes|cancelled_write_bytes):' "/proc/$pid/io"
+fi
+```
+
+Compare [completed write counts and bytes](https://docs.kernel.org/block/stat.html) on the same device and boot. Divide the byte difference by the increase in the first field of `/proc/uptime` for average bytes per second. This avoids errors if UTC changes. These are host writes across all processes. They cannot establish physical flash wear. The supervisor counters are a clue only when the PID and start time stay the same. Cancelled writes, helpers, buffered writes and journal activity prevent exact attribution. Repeat over longer intervals during steady streaming and any naturally occurring recovery or maintenance. Avoid triggering an outage to test wear.
+
 ## Install Runtime Packages
+
+The remaining instructions are for first installation. Use one installer and a trusted, service-owned home and `.config` location. The initial setup requires a new private encoder directory. Inspect unexpected paths or symlinks before proceeding.
 
 ```bash
 sudo apt update
@@ -33,10 +112,19 @@ These commands install but do not enable the system telemetry timer. The user ti
 
 Create the dedicated account if it does not already exist, then install its private configuration:
 
+Check that the source files are readable before setup. If the first install stops after creating the private directory, inspect it before retrying. Only an empty directory created by that attempt should be removed with `rmdir`. Preserve any files and investigate unexpected ownership or links. Before installing OAuth credentials, verify that the directory is a real directory owned by the service account with mode `0700`.
+
 ```bash
 id -u encoder >/dev/null 2>&1 || sudo useradd --create-home --user-group --shell /usr/sbin/nologin encoder
-sudo install -d -m 0700 -o encoder -g encoder /home/encoder/.config/youtube-autoencoder
-sudo install -m 0600 -o encoder -g encoder config/youtube-autoencoder.env.example /home/encoder/.config/youtube-autoencoder/youtube-autoencoder.env
+target=/home/encoder/.config/youtube-autoencoder/youtube-autoencoder.env
+if sudo -u encoder mkdir -p /home/encoder/.config &&
+   sudo -u encoder mkdir -m 0700 /home/encoder/.config/youtube-autoencoder &&
+   sudo test ! -e "$target" && sudo test ! -L "$target"; then
+  sudo install -m 0600 -o encoder -g encoder config/youtube-autoencoder.env.example "$target"
+else
+  printf 'Setup stopped. Check permissions and existing paths for %s\n' "$target" >&2
+  false
+fi
 ```
 
 Edit the config file for your camera URL, OBS profile path, stable instance ID, staging/live privacy, and bitrate. For a public production stream, the lifecycle settings should include:
@@ -56,10 +144,16 @@ YTA_YOUTUBE_COMPLETE_ON_EXIT=false
 Install your OAuth client JSON for the system service account:
 
 ```bash
-sudo install -m 0600 -o encoder -g encoder google-oauth-client.json /home/encoder/.config/youtube-autoencoder/google-oauth-client.json
+target=/home/encoder/.config/youtube-autoencoder/google-oauth-client.json
+if sudo test ! -e "$target" && sudo test ! -L "$target"; then
+  sudo install -m 0600 -o encoder -g encoder google-oauth-client.json "$target"
+else
+  printf 'Setup stopped. Check permissions and existing paths for %s\n' "$target" >&2
+  false
+fi
 ```
 
-Then run:
+Only after successful installation, run the following command. Stop on any unexpected path or error.
 
 ```bash
 sudo -u encoder -H youtube-autoencoder-api authorize

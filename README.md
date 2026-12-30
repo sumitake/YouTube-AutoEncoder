@@ -160,6 +160,8 @@ This verifies the YouTube account, OAuth token, reusable stream, ingest URL, bro
 
 ## Installation
 
+**Existing host?** Follow the [upgrade and recovery checklist](docs/raspberry-pi.md#upgrade-an-existing-encoder) instead. The following steps provision a new host. Run them once with one installer, a trusted service-owned home and `.config` location, and no pre-existing encoder directory. Keep existing files and investigate unexpected symlinks or ownership before continuing.
+
 Provision the YouTube control plane and the encoder host in this order. The detailed console steps and commands remain in the sections that follow.
 
 See the [provisioning and deployment flow](docs/architecture-and-flows.md#provisioning-and-deployment) for the end-to-end setup sequence.
@@ -188,9 +190,23 @@ id -u encoder >/dev/null 2>&1 || sudo useradd --create-home --user-group --shell
 
 Create its private configuration and install the system units:
 
+Check that the source files are readable before setup. If the first install stops after creating the private directory, inspect it before retrying. Only an empty directory created by that attempt should be removed with `rmdir`. Preserve any files and investigate unexpected ownership or links. Before installing OAuth credentials, verify that the directory is a real directory owned by the service account with mode `0700`.
+
 ```bash
-sudo install -d -m 0700 -o encoder -g encoder /home/encoder/.config/youtube-autoencoder
-sudo install -m 0600 -o encoder -g encoder config/youtube-autoencoder.env.example /home/encoder/.config/youtube-autoencoder/youtube-autoencoder.env
+target=/home/encoder/.config/youtube-autoencoder/youtube-autoencoder.env
+if sudo -u encoder mkdir -p /home/encoder/.config &&
+   sudo -u encoder mkdir -m 0700 /home/encoder/.config/youtube-autoencoder &&
+   sudo test ! -e "$target" && sudo test ! -L "$target"; then
+  sudo install -m 0600 -o encoder -g encoder config/youtube-autoencoder.env.example "$target"
+else
+  printf 'Setup stopped. Check permissions and existing paths for %s\n' "$target" >&2
+  false
+fi
+```
+
+Only after the new file is in place, install the units for this mode. Stop on any error.
+
+```bash
 sudo install -m 0644 systemd/youtube-autoencoder@.service /etc/systemd/system/youtube-autoencoder@.service
 sudo install -m 0644 systemd/youtube-autoencoder-telemetry@.service /etc/systemd/system/youtube-autoencoder-telemetry@.service
 sudo install -m 0644 systemd/youtube-autoencoder-telemetry@.timer /etc/systemd/system/youtube-autoencoder-telemetry@.timer
@@ -200,8 +216,20 @@ sudo systemctl daemon-reload
 For a user service instead:
 
 ```bash
-mkdir -p ~/.config/youtube-autoencoder
-install -m 0600 config/youtube-autoencoder.env.example ~/.config/youtube-autoencoder/youtube-autoencoder.env
+target=~/.config/youtube-autoencoder/youtube-autoencoder.env
+if mkdir -p ~/.config &&
+   mkdir -m 0700 ~/.config/youtube-autoencoder &&
+   test ! -e "$target" && test ! -L "$target"; then
+  install -m 0600 config/youtube-autoencoder.env.example "$target"
+else
+  printf 'Setup stopped. Check permissions and existing paths for %s\n' "$target" >&2
+  false
+fi
+```
+
+Only after the new file is in place, install the units for this mode. Stop on any error.
+
+```bash
 mkdir -p ~/.config/systemd/user
 cp systemd/user/youtube-autoencoder.service ~/.config/systemd/user/
 cp systemd/user/youtube-autoencoder-telemetry.service ~/.config/systemd/user/
@@ -335,18 +363,32 @@ If the console only offers a generic installed-app flow in your environment, use
 Install the downloaded JSON for the selected service mode. For system mode:
 
 ```bash
-sudo install -m 0600 -o encoder -g encoder google-oauth-client.json /home/encoder/.config/youtube-autoencoder/google-oauth-client.json
+target=/home/encoder/.config/youtube-autoencoder/google-oauth-client.json
+if sudo test ! -e "$target" && sudo test ! -L "$target"; then
+  sudo install -m 0600 -o encoder -g encoder google-oauth-client.json "$target"
+else
+  printf 'Setup stopped. Check permissions and existing paths for %s\n' "$target" >&2
+  false
+fi
 ```
 
 For user mode:
 
 ```bash
-install -m 0600 google-oauth-client.json ~/.config/youtube-autoencoder/google-oauth-client.json
+target=~/.config/youtube-autoencoder/google-oauth-client.json
+if test ! -e "$target" && test ! -L "$target"; then
+  install -m 0600 google-oauth-client.json "$target"
+else
+  printf 'Setup stopped. Check permissions and existing paths for %s\n' "$target" >&2
+  false
+fi
 ```
 
 The file contains OAuth client credentials. Do not commit it, paste it into issue trackers, or store it in a world-readable location.
 
 ### 6. Authorize the Encoder
+
+Stop if the installation above reported an existing path or error. Check the account, owner, mode and file type before starting authorization.
 
 For system mode, run the helper as the service account:
 
@@ -529,12 +571,10 @@ Each eligible collection performs one [`videos.list`](https://developers.google.
 
 Only the most recent changelog entry is shown here. See `CHANGELOG.md` for full history.
 
-### 2026-07-14 - OAuth-Blocked Recovery
+### 2026-12-29 - Recovery after a cold boot
 
-- Refresh-token rejection and unusable token files now enter an explicit OAuth-blocked state instead of ambiguous retry backoff.
-- A cached token rejected with HTTP 401 now receives one cross-process serialized refresh and one exact request replay; a second rejection blocks on the post-refresh credential state without looping.
-- The supervisor waits without API calls until token content changes, preserves an already-public FFmpeg stream under its watchdog, and revalidates exact lifecycle state after reauthorization.
-- Device authorization keeps normal termination semantics; child-specific signal handling is limited to the visible test-pattern command.
+- Recheck persisted UTC retry deadlines after clock synchronization. Keep normal retry delays and the original broadcast safeguards.
+- Separate updates from initial setup and add field checks for storage, time, remote access and ingest.
 
 ## Repository Layout
 

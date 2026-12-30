@@ -1056,8 +1056,11 @@ def persist_retry(retry_class: str, attempt: int, delay: float) -> str:
 
 def sleep_interruptibly(duration: float) -> None:
     deadline = time.monotonic() + max(0.0, duration)
-    while not stopping and time.monotonic() < deadline:
-        time.sleep(min(1.0, deadline - time.monotonic()))
+    while not stopping:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(1.0, remaining))
 
 
 def failure_retry_class(error: BaseException) -> str:
@@ -1154,7 +1157,11 @@ def supervisor_loop() -> int:
                 f"recovery cooldown class={state.get('retry_class')} "
                 f"attempt={state.get('retry_attempt')} remaining={cooldown:.0f}s"
             )
-            sleep_interruptibly(cooldown)
+            # The wall clock may synchronize long after systemd starts us.
+            # Recheck UTC locally, then reload state before attempting recovery.
+            while not stopping and cooldown > 0:
+                sleep_interruptibly(min(30.0, cooldown))
+                cooldown = retry_cooldown_remaining(state)
             continue
         try:
             token_fingerprint = oauth_token_fingerprint()
