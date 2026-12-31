@@ -62,6 +62,7 @@ def test_selected_vlc_url_prefers_named_selected_source(load_script, monkeypatch
 
 def test_ffmpeg_copy_args(load_script, monkeypatch):
     supervisor = load_script("youtube-autoencoder", "yta_supervisor_copy_args")
+    monkeypatch.setattr(supervisor, "rtsp_options", lambda _: {"allowed_media_types"})
     monkeypatch.setenv("YTA_MODE", "copy")
 
     args = supervisor.ffmpeg_args(
@@ -78,6 +79,7 @@ def test_ffmpeg_copy_args(load_script, monkeypatch):
 
 def test_ffmpeg_transcode_args(load_script, monkeypatch):
     supervisor = load_script("youtube-autoencoder", "yta_supervisor_transcode_args")
+    monkeypatch.setattr(supervisor, "rtsp_options", lambda _: {"allowed_media_types"})
     monkeypatch.setenv("YTA_MODE", "transcode")
     monkeypatch.setenv("YTA_TRANSCODE_SCALE", "-2:1080")
     monkeypatch.setenv("YTA_FPS", "30")
@@ -95,6 +97,7 @@ def test_ffmpeg_transcode_args(load_script, monkeypatch):
 
 def test_ffmpeg_args_omit_rw_timeout_and_emit_progress(load_script, monkeypatch):
     supervisor = load_script("youtube-autoencoder", "yta_supervisor_no_rw_timeout")
+    monkeypatch.setattr(supervisor, "rtsp_options", lambda _: {"rw_timeout"})
     monkeypatch.setenv("YTA_MODE", "copy")
 
     args = supervisor.ffmpeg_args(
@@ -111,6 +114,7 @@ def test_ffmpeg_args_omit_rw_timeout_and_emit_progress(load_script, monkeypatch)
 
 def test_ffmpeg_args_omit_unsupported_timeout(load_script, monkeypatch):
     supervisor = load_script("youtube-autoencoder", "yta_supervisor_no_timeout")
+    monkeypatch.setattr(supervisor, "rtsp_options", lambda _: {"allowed_media_types"})
     monkeypatch.setenv("YTA_MODE", "copy")
 
     args = supervisor.ffmpeg_args(
@@ -123,53 +127,110 @@ def test_ffmpeg_args_omit_unsupported_timeout(load_script, monkeypatch):
     assert "-rw_timeout" not in args
 
 
-def test_ffmpeg_capability_probe_reads_rtsp_demuxer_options(load_script, monkeypatch):
-    supervisor = load_script("youtube-autoencoder", "yta_supervisor_capability")
-    completed = subprocess.CompletedProcess(
-        args=["ffmpeg"],
-        returncode=0,
-        stdout="  -timeout <int64> set timeout\n",
-        stderr="",
-    )
-    monkeypatch.setattr(supervisor.subprocess, "run", lambda *_args, **_kwargs: completed)
+@pytest.mark.parametrize("mode", ["copy", "transcode"])
+@pytest.mark.parametrize("scheme", ["rtsp", "RTSPS"])
+def test_video_only_by_default_preserves_output(load_script, monkeypatch, capsys, mode, scheme):
+    supervisor = load_script("youtube-autoencoder", "yta_video_only")
+    monkeypatch.delenv("YTA_RTSP_VIDEO_ONLY", raising=False)
+    monkeypatch.setenv("YTA_MODE", mode)
+    monkeypatch.setattr(supervisor, "rtsp_options", lambda _: {"allowed_media_types"})
+    url = f"{scheme}://camera.local/private-path"
+    args = supervisor.ffmpeg_args(url, "rtmps://youtube.example/live/key")
+    flag = args.index("-allowed_media_types")
+    assert args.count("-allowed_media_types") == 1
+    assert args[flag + 1] == "video"
+    assert flag < args.index("-i")
+    assert args[args.index("-i") + 1] == url
+    assert [args[i + 1] for i, arg in enumerate(args) if arg == "-map"] == ["0:v:0", "1:a:0"]
+    assert "anullsrc=channel_layout=stereo:sample_rate=48000" in args
+    assert args[args.index("-c:a") + 1] == "aac"
+    log = capsys.readouterr().out
+    assert "YTA_RTSP_VIDEO_ONLY=0" in log
+    assert "private-path" not in log
 
-    assert supervisor.ffmpeg_supports_rtsp_option("timeout") is True
-    assert supervisor.ffmpeg_supports_rtsp_option("rw_timeout") is False
 
-
-def test_ffmpeg_capability_probe_is_cached_per_binary_and_option(load_script, monkeypatch):
+@pytest.mark.parametrize("encoder_support,probe_support", [(True, True), (True, False), (False, True), (False, False)])
+def test_rtsp_capabilities_are_independent(load_script, monkeypatch, encoder_support, probe_support):
     supervisor = load_script("youtube-autoencoder", "yta_supervisor_capability_cache")
-    calls = []
+    monkeypatch.setenv("YTA_FFMPEG", "custom-encoder")
+    monkeypatch.setenv("YTA_FFPROBE", "custom-probe")
+    monkeypatch.setenv("YTA_RTSP_VIDEO_ONLY", "1")
+    monkeypatch.setenv("YTA_SOURCE_PROBE", "1")
+    url = "rtsp://camera.local/stream"
+    lookups = []
+    probes = []
 
-    def inspect(*_args, **_kwargs):
-        calls.append(True)
-        return subprocess.CompletedProcess(
-            args=["ffmpeg"],
-            returncode=0,
-            stdout="  -timeout <int64> set timeout\n",
-            stderr="",
-        )
+    def inspect(args, **kwargs):
+        if "-h" in args:
+            assert args[1:] == ["-hide_banner", "-h", "demuxer=rtsp"]
+            assert kwargs["timeout"] == 5
+            lookups.append(args[0])
+            supported = {"custom-probe": probe_support, "custom-encoder": encoder_support}[args[0]]
+            flag = "allowed_media_types" if supported else "allowed_media_types_extra"
+            return subprocess.CompletedProcess(
+                args, 0, stdout=" -timeout <int64>\n -rw_timeout <int64>\n", stderr=f"  -{flag} <flags>\n"
+            )
+        probes.append(args)
+        return subprocess.CompletedProcess(args, 0, stdout="{}", stderr="")
 
     monkeypatch.setattr(supervisor.subprocess, "run", inspect)
+    for _ in range(2):
+        assert supervisor.source_available(url)
+        args = supervisor.ffmpeg_args(url, "rtmps://youtube.example/live/key")
+        assert ("-allowed_media_types" in args) == encoder_support
+        assert "-timeout" in args and "-rw_timeout" not in args
+    assert lookups == ["custom-probe", "custom-encoder"]
+    assert len(probes) == 2
+    for probe in probes:
+        assert probe[0] == "custom-probe" and probe[-1] == url
+        assert probe[probe.index("-select_streams") + 1] == "v:0"
+        assert "-timeout" in probe and "-rw_timeout" in probe
+        assert probe.count("-allowed_media_types") == int(probe_support)
+        if probe_support:
+            assert probe[probe.index("-allowed_media_types") + 1] == "video"
 
-    assert supervisor.ffmpeg_supports_rtsp_option("timeout") is True
-    assert supervisor.ffmpeg_supports_rtsp_option("timeout") is True
-    assert len(calls) == 1
 
-
-def test_ffmpeg_capability_probe_fails_closed_on_timeout(load_script, monkeypatch):
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [("timeout", "timeout"), ("missing", "FileNotFoundError"), ("nonzero", "exit status 1"), ("banner", "no options parsed")],
+)
+def test_rtsp_capability_failure_expires(load_script, monkeypatch, capsys, failure, reason):
     supervisor = load_script("youtube-autoencoder", "yta_supervisor_capability_timeout")
+    now = 10.0
+    monkeypatch.setattr(supervisor.time, "monotonic", lambda: now)
+    calls = []
 
-    def time_out(*_args, **_kwargs):
-        raise subprocess.TimeoutExpired(cmd="ffmpeg", timeout=5)
+    def inspect(args, **_kwargs):
+        calls.append(args)
+        help_text = " -allowed_media_types <flags>\n"
+        if len(calls) == 1:
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(cmd=args, timeout=5)
+            if failure == "missing":
+                raise FileNotFoundError("private details")
+            if failure == "nonzero":
+                return subprocess.CompletedProcess(args, 1, stdout=help_text, stderr="private details")
+            return subprocess.CompletedProcess(args, 0, stdout="Unknown demuxer\n --allowed_media_types <flags>", stderr="")
+        return subprocess.CompletedProcess(args, 0, stdout=help_text, stderr="")
 
-    monkeypatch.setattr(supervisor.subprocess, "run", time_out)
+    monkeypatch.setattr(supervisor.subprocess, "run", inspect)
+    assert not supervisor.rtsp_options("ffmpeg")
+    now += 59
+    assert not supervisor.rtsp_options("ffmpeg")
+    assert len(calls) == 1
+    log = capsys.readouterr().out
+    assert log.count("could not inspect") == 1
+    assert reason in log and "private details" not in log
+    now += 1
+    assert supervisor.rtsp_options("ffmpeg") == {"allowed_media_types"}
+    assert len(calls) == 2
 
-    assert supervisor.ffmpeg_supports_rtsp_option("timeout") is False
 
-
-def test_source_probe_omits_unadvertised_rtsp_options(load_script, monkeypatch):
+@pytest.mark.parametrize(("url", "enabled"), [("rtsp://camera.local/stream", "0"), ("https://camera.local/video", "1")])
+def test_opt_out_and_other_inputs_keep_previous_options(load_script, monkeypatch, url, enabled):
     supervisor = load_script("youtube-autoencoder", "yta_supervisor_probe_options")
+    monkeypatch.setenv("YTA_RTSP_VIDEO_ONLY", enabled)
+    monkeypatch.setenv("YTA_SOURCE_PROBE", "1")
     calls = []
 
     def capture(args, **_kwargs):
@@ -180,14 +241,34 @@ def test_source_probe_omits_unadvertised_rtsp_options(load_script, monkeypatch):
 
     assert (
         supervisor.source_available(
-            "rtsp://camera.local/stream",
+            url,
             rtsp_timeout_supported=False,
             rtsp_rw_timeout_supported=False,
         )
         is True
     )
-    assert "-timeout" not in calls[0]
-    assert "-rw_timeout" not in calls[0]
+    encoder = supervisor.ffmpeg_args(url, "rtmps://youtube.example/live/key", rtsp_timeout_supported=False)
+    assert len(calls) == 1 and calls[0][-1] == url
+    for args in [calls[0], encoder]:
+        assert "-timeout" not in args
+        assert "-rw_timeout" not in args
+        assert "-allowed_media_types" not in args
+
+
+def test_opt_out_keeps_detected_timeouts(load_script, monkeypatch):
+    supervisor = load_script("youtube-autoencoder", "yta_legacy_negotiation")
+    monkeypatch.setenv("YTA_RTSP_VIDEO_ONLY", "0")
+    monkeypatch.setattr(supervisor, "rtsp_options", lambda _: {"allowed_media_types", "timeout", "rw_timeout"})
+    args = supervisor.rtsp_input_args("ffprobe", "rtsp://camera.local/stream", timeout_supported=None, rw_timeout_supported=None)
+    assert "-timeout" in args and "-rw_timeout" in args
+    assert "-allowed_media_types" not in args
+
+
+def test_disabled_source_probe_skips_capability_lookup(load_script, monkeypatch):
+    supervisor = load_script("youtube-autoencoder", "yta_disabled_probe")
+    monkeypatch.setenv("YTA_SOURCE_PROBE", "0")
+    monkeypatch.setattr(supervisor.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected subprocess"))
+    assert supervisor.source_available("rtsp://camera.local/stream")
 
 
 def test_progress_watchdog_detects_stall(load_script):

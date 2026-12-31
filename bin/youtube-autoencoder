@@ -46,7 +46,7 @@ URL_CREDENTIALS_RE = re.compile(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)[^/\s:@]
 RTMP_SECRET_PATH_RE = re.compile(r"(?i)\b(?P<prefix>rtmps?://[^\s/]+/)[^\s]+")
 YOUTUBE_SECRET_PATH_RE = re.compile(r"(?i)\b(?P<prefix>https?://[^\s/]*(?:youtube|google)[^\s/]*/)[^\s]+")
 PROGRESS_LINE_RE = re.compile(r"^[A-Za-z0-9_]+=.*$")
-RTSP_OPTION_CACHE: dict[tuple[str, str], bool] = {}
+RTSP_OPTION_CACHE: dict[str, tuple[float, set[str]]] = {}
 SUPERVISOR_LOCK_FILE = pathlib.Path(
     os.environ.get("YTA_SUPERVISOR_LOCK_FILE", HOME / ".config/youtube-autoencoder/supervisor.lock")
 ).expanduser()
@@ -375,33 +375,67 @@ def stream_config() -> tuple[str, str]:
     return source_url(), output_url()
 
 
-def binary_supports_rtsp_option(binary: str, option: str) -> bool:
-    cache_key = (binary, option)
-    if cache_key in RTSP_OPTION_CACHE:
-        return RTSP_OPTION_CACHE[cache_key]
+def rtsp_options(binary: str) -> set[str]:
+    """Read all RTSP input options in one bounded lookup per executable."""
+    cached = RTSP_OPTION_CACHE.get(binary)
+    if cached and time.monotonic() < cached[0]:
+        return cached[1]
+    options: set[str] = set()
     try:
         result = subprocess.run(
             [binary, "-hide_banner", "-h", "demuxer=rtsp"],
             text=True,
+            errors="replace",
             capture_output=True,
             timeout=5,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        log(f"could not inspect {pathlib.Path(binary).name} RTSP options: {exc}")
-        return False
-    output = "\n".join((result.stdout or "", result.stderr or ""))
-    supported = any(line.lstrip().startswith(f"-{option} ") for line in output.splitlines())
-    RTSP_OPTION_CACHE[cache_key] = supported
-    return supported
+    except subprocess.TimeoutExpired:
+        reason = "timeout"
+    except OSError as exc:
+        reason = type(exc).__name__
+    else:
+        if result.returncode:
+            reason = f"exit status {result.returncode}"
+        else:
+            reason = "no options parsed"
+            output = f"{result.stdout}\n{result.stderr}"
+            options = set(re.findall(r"^[ \t]*-([a-zA-Z0-9_]+)[ \t]+<", output, re.MULTILINE))
+    if options:
+        expires = float("inf")
+    else:
+        log(f"could not inspect {pathlib.Path(binary).name} RTSP options ({reason}), skipping optional flags for 60s")
+        expires = time.monotonic() + 60
+    RTSP_OPTION_CACHE[binary] = (expires, options)
+    return options
 
 
-def ffmpeg_supports_rtsp_option(option: str) -> bool:
-    return binary_supports_rtsp_option(env("YTA_FFMPEG", "ffmpeg"), option)
-
-
-def ffprobe_supports_rtsp_option(option: str) -> bool:
-    return binary_supports_rtsp_option(env("YTA_FFPROBE", "ffprobe"), option)
+def rtsp_input_args(
+    binary: str,
+    url: str,
+    *,
+    timeout_supported: bool | None,
+    rw_timeout_supported: bool | None = False,
+) -> list[str]:
+    video_only = url.lower().startswith(("rtsp://", "rtsps://")) and bool_env("YTA_RTSP_VIDEO_ONLY", True)
+    args = ["-rtsp_transport", env("YTA_RTSP_TRANSPORT", "tcp")]
+    if video_only or timeout_supported is None or rw_timeout_supported is None:
+        options = rtsp_options(binary)
+        if timeout_supported is None:
+            timeout_supported = "timeout" in options
+        if rw_timeout_supported is None:
+            rw_timeout_supported = "rw_timeout" in options
+        if video_only and "allowed_media_types" in options:
+            # Avoid synchronizing video to unused camera tracks. Audio comes from anullsrc.
+            args.extend(["-allowed_media_types", "video"])
+            log(f"{pathlib.Path(binary).name} requesting only RTSP video, set YTA_RTSP_VIDEO_ONLY=0 if incompatible")
+        elif video_only and options:
+            log(f"{pathlib.Path(binary).name} lacks allowed_media_types, using default RTSP tracks")
+    if timeout_supported:
+        args.extend(["-timeout", env("YTA_RTSP_CONNECT_TIMEOUT_US", "5000000")])
+    if rw_timeout_supported:
+        args.extend(["-rw_timeout", env("YTA_RTSP_RW_TIMEOUT_US", "15000000")])
+    return args
 
 
 def source_available(
@@ -412,22 +446,19 @@ def source_available(
 ) -> bool:
     if not bool_env("YTA_SOURCE_PROBE", True):
         return True
-    if rtsp_timeout_supported is None:
-        rtsp_timeout_supported = ffprobe_supports_rtsp_option("timeout")
-    if rtsp_rw_timeout_supported is None:
-        rtsp_rw_timeout_supported = ffprobe_supports_rtsp_option("rw_timeout")
+    binary = env("YTA_FFPROBE", "ffprobe")
     cmd = [
-        env("YTA_FFPROBE", "ffprobe"),
+        binary,
         "-hide_banner",
         "-v",
         "error",
-        "-rtsp_transport",
-        env("YTA_RTSP_TRANSPORT", "tcp"),
+        *rtsp_input_args(
+            binary,
+            url,
+            timeout_supported=rtsp_timeout_supported,
+            rw_timeout_supported=rtsp_rw_timeout_supported,
+        ),
     ]
-    if rtsp_timeout_supported:
-        cmd.extend(["-timeout", env("YTA_RTSP_CONNECT_TIMEOUT_US", "5000000")])
-    if rtsp_rw_timeout_supported:
-        cmd.extend(["-rw_timeout", env("YTA_RTSP_RW_TIMEOUT_US", "15000000")])
     cmd.extend(
         [
             "-select_streams",
@@ -537,10 +568,9 @@ def ffmpeg_args(
 ) -> list[str]:
     mode = env("YTA_MODE", "copy").lower()
     audio_rate = env("YTA_AUDIO_SAMPLE_RATE", "48000")
-    if rtsp_timeout_supported is None:
-        rtsp_timeout_supported = ffmpeg_supports_rtsp_option("timeout")
+    binary = env("YTA_FFMPEG", "ffmpeg")
     args = [
-        env("YTA_FFMPEG", "ffmpeg"),
+        binary,
         "-hide_banner",
         "-nostdin",
         "-nostats",
@@ -552,11 +582,8 @@ def ffmpeg_args(
         "pipe:1",
         "-fflags",
         "+genpts",
-        "-rtsp_transport",
-        env("YTA_RTSP_TRANSPORT", "tcp"),
+        *rtsp_input_args(binary, input_url, timeout_supported=rtsp_timeout_supported),
     ]
-    if rtsp_timeout_supported:
-        args.extend(["-timeout", env("YTA_RTSP_CONNECT_TIMEOUT_US", "5000000")])
     args.extend(
         [
             "-i",
