@@ -2,6 +2,11 @@
 
 All notable project changes are recorded here. The README shows only the most recent entry.
 
+## 2026-12-30 - Video-only RTSP input
+
+- Request only video from compatible RTSP cameras by default. Set `YTA_RTSP_VIDEO_ONLY=0` for cameras that require other tracks.
+- Check FFmpeg and FFprobe support independently and retry failed capability checks after a cooldown.
+
 ## 2026-12-29 - Recovery after a cold boot
 
 - Recheck persisted UTC retry deadlines after clock synchronization. Keep normal retry delays and the original broadcast safeguards.

@@ -261,6 +261,7 @@ The service is configured entirely through environment variables. The most impor
 | `YTA_YOUTUBE_TRANSITION_TIMEOUT_SEC` | Upper bound for a lifecycle transition sequence. |
 | `YTA_FFMPEG_PROGRESS_TIMEOUT_SEC` | Maximum time without increasing FFmpeg media output before restart. |
 | `YTA_SOURCE_PROBE` | Probe the camera before creating a broadcast. |
+| `YTA_RTSP_VIDEO_ONLY` | Request only video from RTSP and RTSPS cameras in both copy and transcode modes. Defaults to `1`. Set to `0` to restore the previous track negotiation. |
 | `YTA_MAX_RUNTIME` | Optional forced FFmpeg rotation interval. `0` disables rotation. |
 | `YTA_TELEMETRY_ENABLED` | Enable optional local video telemetry. Defaults to `false`. |
 | `YTA_TELEMETRY_MIN_INTERVAL_SEC` | Minimum delay between eligible API attempts; values below `300` are clamped to `300`. |
@@ -560,7 +561,8 @@ Each eligible collection performs one [`videos.list`](https://developers.google.
 - A live broadcast cannot return to a scheduled or testing state. After an event reaches `live`, recovery preserves it until an operator explicitly completes it.
 - A public event intentionally remains public during a camera or host outage, so its existing watch page may temporarily show unavailable video while the encoder recovers.
 - `YTA_MODE=copy` is lowest CPU, but it only works when the camera video stream is compatible with YouTube ingest expectations. H.265 or unusual camera output usually requires `YTA_MODE=transcode`.
-- The production encoder adds synthetic silent audio because YouTube ingest generally behaves better with audio present. It does not preserve camera audio today.
+- FFmpeg and FFprobe each use `-allowed_media_types video` when their own RTSP demuxer advertises it. This can prevent freezes caused by synchronizing video with an unused camera audio track. It cannot fix missing video frames or faulty video timestamps.
+- Some cameras require additional tracks during setup. If the camera check or encoder starts failing after an upgrade, follow the [upgrade checklist](docs/raspberry-pi.md#upgrade-an-existing-encoder) and set `YTA_RTSP_VIDEO_ONLY=0` in the service environment. Both settings send generated silent AAC audio to YouTube.
 - The OBS scene parser is intentionally narrow. It looks for VLC sources and playlist URLs; complex OBS scenes, filters, browser sources, or arbitrary OBS plugins are not reproduced.
 - The scripts redact credentials from their own logs, but privileged local users may still see full FFmpeg command-line arguments while a stream is active.
 - Copy mode can expose camera timestamp or codec defects. Public promotion remains blocked unless YouTube reports active, healthy, live ingest; inspect health details before selecting a transcode mode.
@@ -571,10 +573,10 @@ Each eligible collection performs one [`videos.list`](https://developers.google.
 
 Only the most recent changelog entry is shown here. See `CHANGELOG.md` for full history.
 
-### 2026-12-29 - Recovery after a cold boot
+### 2026-12-30 - Video-only RTSP input
 
-- Recheck persisted UTC retry deadlines after clock synchronization. Keep normal retry delays and the original broadcast safeguards.
-- Separate updates from initial setup and add field checks for storage, time, remote access and ingest.
+- Request only video from compatible RTSP cameras by default. Set `YTA_RTSP_VIDEO_ONLY=0` for cameras that require other tracks.
+- Check FFmpeg and FFprobe support independently and retry failed capability checks after a cooldown.
 
 ## Repository Layout
 

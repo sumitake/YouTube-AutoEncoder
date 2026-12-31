@@ -6,6 +6,10 @@ These notes describe a low-overhead Raspberry Pi deployment for a dedicated stre
 
 Use a maintenance window. Stop here if you do not know which account, service mode or configuration paths are in use. On an existing host, skip the fresh installation and authorization sections below.
 
+**RTSP compatibility on upgrade.** The encoder now requests video alone by default, including on existing installations. Cameras that require audio or metadata during setup can enter repeated source retries. If unsure about an unattended camera, set `YTA_RTSP_VIDEO_ONLY=0` in its service environment file before starting the upgraded encoder. Test the default during a maintenance window. The output keeps silent AAC audio either way.
+
+FFprobe and FFmpeg check their own RTSP options, so mixed versions may request different tracks. If either tool cannot read its options, it skips optional flags and can check again on the next attempt after 60 seconds. Check the service log for each tool's choice. If video-only setup fails, use the procedure below to restart with `YTA_RTSP_VIDEO_ONLY=0` and confirm camera motion, ingest and public playback.
+
 1. Record the service name, enablement and running states of the service and timer, overrides, installed version and last known event. Keep this record through rollback. Stop any running telemetry timer first, even if disabled at boot, and wait for its one-shot service to finish.
 
    Check the encoder's retry history before stopping it. Use an account with journal access and keep the output private. Run `journalctl --list-boots`. For each retained boot through the current one, in order, substitute the listed 32-digit hexadecimal ID for `BOOT_ID`. Use the deployed unit name and, for a user service, its numeric account ID for that boot.
