@@ -390,16 +390,21 @@ def rtsp_options(binary: str) -> set[str]:
             timeout=5,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+    except subprocess.TimeoutExpired:
+        reason = "timeout"
+    except OSError as exc:
+        reason = type(exc).__name__
     else:
-        if result.returncode == 0:
+        if result.returncode:
+            reason = f"exit status {result.returncode}"
+        else:
+            reason = "no options parsed"
             output = f"{result.stdout}\n{result.stderr}"
             options = set(re.findall(r"^[ \t]*-([a-zA-Z0-9_]+)[ \t]+<", output, re.MULTILINE))
     if options:
         expires = float("inf")
     else:
-        log(f"could not inspect {pathlib.Path(binary).name} RTSP options, skipping optional flags for 60s")
+        log(f"could not inspect {pathlib.Path(binary).name} RTSP options ({reason}), skipping optional flags for 60s")
         expires = time.monotonic() + 60
     RTSP_OPTION_CACHE[binary] = (expires, options)
     return options

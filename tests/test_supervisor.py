@@ -190,8 +190,11 @@ def test_rtsp_capabilities_are_independent(load_script, monkeypatch, encoder_sup
             assert probe[probe.index("-allowed_media_types") + 1] == "video"
 
 
-@pytest.mark.parametrize("failure", ["timeout", "missing", "nonzero", "banner"])
-def test_rtsp_capability_failure_expires(load_script, monkeypatch, capsys, failure):
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [("timeout", "timeout"), ("missing", "FileNotFoundError"), ("nonzero", "exit status 1"), ("banner", "no options parsed")],
+)
+def test_rtsp_capability_failure_expires(load_script, monkeypatch, capsys, failure, reason):
     supervisor = load_script("youtube-autoencoder", "yta_supervisor_capability_timeout")
     now = 10.0
     monkeypatch.setattr(supervisor.time, "monotonic", lambda: now)
@@ -204,9 +207,9 @@ def test_rtsp_capability_failure_expires(load_script, monkeypatch, capsys, failu
             if failure == "timeout":
                 raise subprocess.TimeoutExpired(cmd=args, timeout=5)
             if failure == "missing":
-                raise FileNotFoundError
+                raise FileNotFoundError("private details")
             if failure == "nonzero":
-                return subprocess.CompletedProcess(args, 1, stdout=help_text, stderr="")
+                return subprocess.CompletedProcess(args, 1, stdout=help_text, stderr="private details")
             return subprocess.CompletedProcess(args, 0, stdout="Unknown demuxer\n --allowed_media_types <flags>", stderr="")
         return subprocess.CompletedProcess(args, 0, stdout=help_text, stderr="")
 
@@ -215,7 +218,9 @@ def test_rtsp_capability_failure_expires(load_script, monkeypatch, capsys, failu
     now += 59
     assert not supervisor.rtsp_options("ffmpeg")
     assert len(calls) == 1
-    assert capsys.readouterr().out.count("could not inspect") == 1
+    log = capsys.readouterr().out
+    assert log.count("could not inspect") == 1
+    assert reason in log and "private details" not in log
     now += 1
     assert supervisor.rtsp_options("ffmpeg") == {"allowed_media_types"}
     assert len(calls) == 2
