@@ -18,6 +18,7 @@ def app(load_script, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "bin"))
     monkeypatch.setenv("YTA_MODE", "transcode")
     monkeypatch.setenv("YTA_WEATHER_ENABLED", "1")
+    monkeypatch.setenv("YTA_WEATHER_INTERFACE", "eth0")
     monkeypatch.setenv("YTA_TEMPEST_SERIAL", "ST-00000512")
     for font in (
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -30,9 +31,10 @@ def app(load_script, monkeypatch):
 
 
 @pytest.fixture
-def weather(app):
+def weather(app, monkeypatch):
     import yta_weather
 
+    monkeypatch.setattr(yta_weather.socket, "SO_BINDTODEVICE", 25, raising=False)
     return yta_weather
 
 
@@ -57,6 +59,12 @@ def test_default_off_and_copy_have_no_listener(app, monkeypatch, weather):
     "key,value",
     [
         ("YTA_TEMPEST_SERIAL", ""),
+        ("YTA_WEATHER_INTERFACE", ""),
+        ("YTA_WEATHER_INTERFACE", "a" * 16),
+        ("YTA_WEATHER_DESTINATION", "0.0.0.0"),
+        ("YTA_WEATHER_DESTINATION", "224.0.0.1"),
+        ("YTA_WEATHER_DESTINATION", "not-an-ip"),
+        ("YTA_WEATHER_DESTINATION", "::1"),
         ("YTA_WEATHER_WIDTH", "10000000"),
         ("YTA_WEATHER_FONT", "/missing.ttf"),
         ("YTA_WEATHER_CORNER", "x=42"),
@@ -138,28 +146,21 @@ def test_expire_recover_and_failed_write(weather, tmp_path, monkeypatch):
 
 
 def test_udp_lifecycle(app, weather, monkeypatch):
-    real_socket = weather.socket.socket
     calls = []
 
     class FakeSocket:
-        def __init__(self, *args):
-            self.inner = real_socket(*args)
+        def setsockopt(self, level, key, value):
+            if key == weather.socket.SO_BINDTODEVICE:
+                calls.append(value)
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            self.inner.close()
-
-        def __getattr__(self, name):
-            return getattr(self.inner, name)
+        def setblocking(self, value):
+            assert not value
 
         def bind(self, address):
             calls.append(address)
-            self.inner.bind(("127.0.0.1", 0))
 
         def recv(self, limit):
-            if len(calls) == 1:
+            if len(calls) == 2:
                 calls.append(limit)
                 return json.dumps(
                     {
@@ -168,10 +169,12 @@ def test_udp_lifecycle(app, weather, monkeypatch):
                         "obs": [[int(time.time()), 0, 3, 5, 315, 3, 1001, 20, 55, 1, 1, 1, 0, 0, 0, 0, 2.5, 1]],
                     }
                 ).encode()
-            raise TimeoutError
+            raise BlockingIOError
 
-    monkeypatch.setattr(weather.socket, "socket", FakeSocket)
-    with pytest.raises(RuntimeError, match="encoder error"), app.weather_layer() as layer:
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(weather.socket, "socket", lambda *_: nullcontext(FakeSocket()))
+    with app.weather_layer() as layer:
         png, _ = layer
         end = time.monotonic() + 3
         while time.monotonic() < end:
@@ -181,8 +184,7 @@ def test_udp_lifecycle(app, weather, monkeypatch):
             time.sleep(0.02)
         else:
             pytest.fail("panel never appeared")
-        assert calls == [("", 50222), 4097]
-        raise RuntimeError("encoder error")
+        assert calls == [b"eth0", ("255.255.255.255", 50222), 4097]
     assert not png.exists()
 
 
@@ -196,8 +198,23 @@ def test_failed_bind_and_backoff_interrupt(weather, tmp_path, monkeypatch):
         raise OSError()
 
     monkeypatch.setattr(weather.socket, "socket", fail)
-    weather.listen(stop, None, d, lambda msg: None)
+    weather.listen(stop, None, d, lambda msg: None, b"eth0", "255.255.255.255")
     assert d.last is None
+
+
+def test_temp_cleanup_recovers_blank(weather, tmp_path):
+    d = weather.Display(tmp_path, weather.Panel())
+    blank = d.path.read_bytes()
+    d.update(sample(weather))
+    d.blank.unlink()
+    d.update(None)
+    assert d.path.read_bytes() == d.blank.read_bytes() == blank
+
+
+def test_device_binding_is_required(app, weather, monkeypatch):
+    monkeypatch.delattr(weather.socket, "SO_BINDTODEVICE")
+    with app.weather_layer() as layer:
+        assert layer is None
 
 
 def test_real_filtered_frames(app, weather, monkeypatch, tmp_path):

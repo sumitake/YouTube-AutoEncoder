@@ -147,6 +147,10 @@ def test_packet_of_4096_bytes_can_be_accepted(load_script):
     [
         obs_row()[:17],
         obs_row(**{"2": True}),
+        obs_row(**{"2": 10, "3": 4}),
+        obs_row(**{"7": 101}),
+        obs_row(**{"7": -101}),
+        obs_row(**{"14": None, "15": 1}),
         obs_row(**{"2": "2.5"}),
         obs_row(**{"3": False}),
         obs_row(**{"4": 360.1}),
@@ -334,3 +338,13 @@ def test_stale_observation_cannot_be_revived_by_fresh_strikes_or_clock_changes(l
     assert st.current(NOW + 175, MONO + 181) is None
     st.feed(obs_packet(row=obs_row(**{"0": NOW + 176})), NOW + 176, MONO + 182)
     assert st.current(NOW + 176, MONO + 182).lightning is True
+
+
+@pytest.mark.parametrize("kind", [1, 3])
+def test_rain_without_accumulation_and_unused_nulls(load_script, kind):
+    st = station(load_script)
+    st.feed(obs_packet(row=obs_row(**{"6": None, "11": None, "13": kind, "14": None})), NOW, MONO)
+    assert st.current(NOW, MONO).rain
+    st.feed(strike_packet(energy=-1), NOW, MONO)
+    assert not st.current(NOW, MONO).lightning
+    assert st.current(NOW + 1, MONO - 1) is None

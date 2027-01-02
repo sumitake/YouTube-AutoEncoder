@@ -124,11 +124,16 @@ class Station:
             if not isinstance(obs, list) or len(obs) != 1 or not isinstance(obs[0], list):
                 return
             row = obs[0]
-            if len(row) < _OBS_LEN or not all(map(_numeric, row)):
+            # Only weather fields used below are required. Other sensors can report null.
+            if len(row) < _OBS_LEN or not all(_numeric(row[i]) for i in (0, 2, 3, 4, 7, 12, 13, 15)):
                 return
             epoch, _, wind, gust, direction = row[:5]
             temperature = row[7]
             rain_mm, precip, distance, count = row[12:16]
+            if distance is None and count == 0:
+                distance = 0
+            if not _numeric(distance):
+                return
             if not (0 <= wind <= gust <= 150 and 0 <= direction <= 360 and -100 <= temperature <= 100):
                 return
             if not (0 <= rain_mm <= 1000 and precip in (0, 1, 2, 3) and 0 <= count <= 100000 and count == int(count)):

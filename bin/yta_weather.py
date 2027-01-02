@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import os
 import socket
 import tempfile
@@ -133,6 +134,10 @@ class Display:
             return
         self.next.unlink(missing_ok=True)
         if report is None:
+            if not self.blank.exists():
+                # A temporary-file cleaner can remove an unused reserve on a long run.
+                self.panel.draw(None).save(self.next)
+                self.next.replace(self.blank)
             os.link(self.blank, self.next)
         else:
             self.panel.draw(report).save(self.next)
@@ -140,14 +145,15 @@ class Display:
         self.last = report
 
 
-def listen(stop, station, display, log):
+def listen(stop, station, display, log, interface, destination):
     warned = False
     while not stop.is_set():
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
                 udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
-                udp.bind(("", 50222))
-                udp.settimeout(0.25)
+                udp.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface)
+                udp.bind((destination, 50222))
+                udp.setblocking(False)
                 log("weather listening for local Tempest observations")
                 next_frame = 0.0
                 while not stop.is_set():
@@ -155,7 +161,7 @@ def listen(stop, station, display, log):
                     for _ in range(16):
                         try:
                             data = udp.recv(4097)
-                        except TimeoutError:
+                        except BlockingIOError:
                             break
                         station.feed(data, time.time(), time.monotonic())
                         if stop.is_set():
@@ -183,12 +189,20 @@ def listen(stop, station, display, log):
 
 @contextlib.contextmanager
 def overlay(log):
+    interface = os.environ["YTA_WEATHER_INTERFACE"].encode("ascii")
+    destination = ipaddress.IPv4Address(os.getenv("YTA_WEATHER_DESTINATION", "255.255.255.255"))
+    if not 1 <= len(interface) <= 15 or b"\0" in interface or not hasattr(socket, "SO_BINDTODEVICE"):
+        raise ValueError("expected a Linux network interface")
+    if destination.is_unspecified or destination.is_multicast:
+        raise ValueError("expected an IPv4 broadcast destination")
     station = Station(os.environ["YTA_TEMPEST_SERIAL"])
     panel = Panel()
     with tempfile.TemporaryDirectory(prefix="yta-weather-", ignore_cleanup_errors=True) as directory:
         display = Display(Path(directory), panel)
         stop = threading.Event()
-        thread = threading.Thread(target=listen, args=(stop, station, display, log), daemon=True)
+        thread = threading.Thread(
+            target=listen, args=(stop, station, display, log, interface, str(destination)), daemon=True
+        )
         thread.start()
         try:
             yield display.path, panel.position

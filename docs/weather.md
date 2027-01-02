@@ -5,7 +5,7 @@ The optional panel adds current wind, gusts and air temperature to the video. It
 ## Before enabling
 
 1. Check your permission to display the station data on streams and recordings. The [remote API policy](https://weatherflow.github.io/Tempest/api/remote-developer-policy.html) treats local access separately. Review the [organizational terms](https://help.tempest.earth/hc/en-us/articles/214935288-Terms-Conditions-for-Commercial-Services) when applicable.
-2. Verify the hub broadcasts reach the encoder on IPv4 UDP port 50222. A shared internet connection does not ensure local broadcasts can reach both devices. Use a trusted LAN. The listener binds all local IPv4 interfaces. Keep this port off the public internet.
+2. Verify the hub broadcasts reach the encoder on IPv4 UDP port 50222. A shared internet connection does not ensure local broadcasts can reach both devices. Select the trusted Linux interface that receives the packets. Keep this port off the public internet.
 3. Identify the sensor's `ST-` serial from its device settings. The public station number and the hub serial are different identifiers. Serial matching prevents accidental selection of another station. Local UDP is unauthenticated. Treat readings as informational and use an independent lightning warning system.
 4. Save the current encoder binary and profile. Compositing requires decoding and re-encoding every frame, even when the panel is hidden. Benchmark the intended resolution, frame rate and bitrate with a private output before changing a live stream.
 
@@ -33,6 +33,7 @@ YTA_GOP=60
 YTA_TRANSCODE_ENCODER=libx264
 YTA_WEATHER_ENABLED=1
 YTA_TEMPEST_SERIAL=ST-00000000
+YTA_WEATHER_INTERFACE=eth0
 YTA_WEATHER_FIELDS=wind,gust,air,rain,lightning
 YTA_WEATHER_UNITS=imperial
 YTA_WEATHER_CORNER=lower-left
@@ -41,6 +42,7 @@ YTA_WEATHER_BACKGROUND=06342D
 YTA_WEATHER_ACCENT=FFDA81
 ```
 
+- Replace `eth0` with your interface name. The listener requires Linux device binding and defaults to the limited broadcast address `255.255.255.255`. For a directed broadcast set `YTA_WEATHER_DESTINATION` to its numeric IPv4 destination. If device binding fails the panel stays hidden. Do not grant extra privileges or open public ports.
 - Choose at least one of `wind`, `gust` and `air`. Wind direction is the direction the wind comes from. The average and maximum three-second gust refer to the observation interval. Wind that rounds to zero displays as calm.
 - Use `imperial` for mph and °F or `metric` for km/h and °C. Rain appears on reports of rain or measured precipitation. Recent lightning appears for 30 minutes after a reported strike within 16 km, or a positive strike count with average distance within 16 km. Both indicators require fresh weather.
 - Choose `lower-left`, `lower-right`, `upper-left` or `upper-right`. Width is 280–1200 output pixels. About 30% of the output width is a starting point. Colors use six hexadecimal digits. Set `YTA_WEATHER_FONT` to a readable TrueType font if DejaVu Sans Bold is unavailable.
