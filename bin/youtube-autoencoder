@@ -565,8 +565,11 @@ def ffmpeg_args(
     ingest_url: str,
     *,
     rtsp_timeout_supported: bool | None = None,
+    weather: tuple[pathlib.Path, str] | None = None,
 ) -> list[str]:
     mode = env("YTA_MODE", "copy").lower()
+    encoder = env("YTA_TRANSCODE_ENCODER", "libx264")
+    vaapi = mode == "transcode" and encoder == "h264_vaapi"
     audio_rate = env("YTA_AUDIO_SAMPLE_RATE", "48000")
     binary = env("YTA_FFMPEG", "ffmpeg")
     args = [
@@ -580,6 +583,7 @@ def ffmpeg_args(
         env("YTA_FFMPEG_PROGRESS_INTERVAL_SEC", "5"),
         "-progress",
         "pipe:1",
+        *(["-vaapi_device", env("YTA_VAAPI_DEVICE", "/dev/dri/renderD128")] if vaapi else []),
         "-fflags",
         "+genpts",
         *rtsp_input_args(binary, input_url, timeout_supported=rtsp_timeout_supported),
@@ -592,20 +596,29 @@ def ffmpeg_args(
             "lavfi",
             "-i",
             f"anullsrc=channel_layout=stereo:sample_rate={audio_rate}",
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
         ]
     )
     if mode == "copy":
-        args.extend(["-c:v", "copy"])
+        args.extend(["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy"])
     elif mode == "transcode":
-        encoder = env("YTA_TRANSCODE_ENCODER", "libx264")
+        filters = f"scale={env('YTA_TRANSCODE_SCALE', '-2:720')},fps={env('YTA_FPS', '30')},format=yuv420p"
+        upload = ",format=nv12,hwupload" if vaapi else ""
+        if weather is None:
+            args.extend(["-map", "0:v:0", "-map", "1:a:0", "-vf", filters + upload])
+        else:
+            png, position = weather
+            # Loop one atomically refreshed file. Keep image probing and buffering short.
+            args.extend([
+                "-thread_queue_size", "1", "-probesize", "32", "-analyzeduration", "1",
+                "-fpsprobesize", "0", "-threads:v", "1", "-f", "image2", "-pattern_type", "none",
+                "-loop", "1", "-framerate", "4", "-i", str(png),
+                "-filter_complex",
+                f"[0:v]setpts=PTS-STARTPTS,{filters}[video];[2:v]setpts=PTS-STARTPTS[badge];"
+                f"[video][badge]overlay={position}:eof_action=pass:repeatlast=0{upload}[composite]",
+                "-map", "[composite]", "-map", "1:a:0",
+            ])
         args.extend(
             [
-                "-vf",
-                f"scale={env('YTA_TRANSCODE_SCALE', '-2:720')},fps={env('YTA_FPS', '30')},format=yuv420p",
                 "-c:v",
                 encoder,
                 "-b:v",
@@ -616,8 +629,7 @@ def ffmpeg_args(
                 env("YTA_VIDEO_BUFSIZE", "8000k"),
                 "-g",
                 env("YTA_GOP", "60"),
-                "-pix_fmt",
-                "yuv420p",
+                *([] if vaapi else ["-pix_fmt", "yuv420p"]),
             ]
         )
         if encoder == "libx264":
@@ -1128,19 +1140,38 @@ def stop_child(signum: int, _frame: Any) -> None:
         child.send_signal(signal.SIGINT)
 
 
+@contextlib.contextmanager
+def weather_layer():
+    with contextlib.ExitStack() as stack:
+        layer = None
+        if env("YTA_MODE", "copy").lower() == "transcode" and bool_env("YTA_WEATHER_ENABLED"):
+            try:
+                from yta_weather import overlay
+
+                layer = stack.enter_context(overlay(log))
+            except Exception as exc:
+                log(f"weather unavailable ({type(exc).__name__}), continuing without overlay")
+        yield layer
+
+
 def run_once(cached_state: dict[str, Any] | None = None) -> int:
-    global child
     input_url, ingest_url = stream_config()
     max_runtime = parse_duration(env("YTA_MAX_RUNTIME", "0"))
     if not source_available(input_url):
         raise SourceUnavailable("camera source probe failed")
 
     prepared_state = prepare_youtube_lifecycle(cached_state or {})
+    with weather_layer() as layer:
+        args = ffmpeg_args(input_url, ingest_url, weather=layer)
+        return run_encoder(args, prepared_state, max_runtime)
 
+
+def run_encoder(args: list[str], prepared_state: dict[str, Any], max_runtime: float) -> int:
+    global child
     log(f"starting ffmpeg mode={env('YTA_MODE', 'copy')}")
     started = time.monotonic()
     child = subprocess.Popen(
-        ffmpeg_args(input_url, ingest_url),
+        args,
         stderr=subprocess.STDOUT,
         stdout=subprocess.PIPE,
         text=True,

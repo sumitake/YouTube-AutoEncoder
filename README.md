@@ -24,7 +24,7 @@ The intended outcome is an appliance-like encoder that can be deployed on a Rasp
 - Project maturity: operational package with unattended lifecycle recovery.
 - Primary target: Debian/Raspberry Pi OS with systemd.
 - Runtime dependencies: Python 3.11 or newer, FFmpeg, FFprobe.
-- Python dependencies: standard library only.
+- The default encoder uses the Python standard library. The optional [Tempest weather overlay](docs/weather.md) also uses Pillow and a TrueType font.
 - YouTube integration: OAuth device flow plus YouTube Data API v3 live-streaming endpoints.
 
 ## Architecture
@@ -252,6 +252,7 @@ The service is configured entirely through environment variables. The most impor
 | `YTA_OBS_SCENE_FILE` | OBS scene file used to discover a VLC/RTSP source when `YTA_SOURCE_URL` is not set. |
 | `YTA_OBS_SOURCE_NAME` | Optional OBS VLC source name selector. |
 | `YTA_MODE` | `copy` for low CPU video copy, or `transcode` for re-encoding. |
+| `YTA_WEATHER_ENABLED` | Add the [local Tempest weather panel](docs/weather.md) in transcode mode. Disabled by default. |
 | `YTA_YOUTUBE_LIFECYCLE` | Enable or disable API-managed broadcast lifecycle. |
 | `YTA_INSTANCE_ID` | Stable deployment identity stored in private lifecycle state and used to scope legacy migration. |
 | `YTA_YOUTUBE_STAGING_PRIVACY` | Visibility for a new event before health confirmation; use `unlisted`. |
@@ -573,10 +574,9 @@ Each eligible collection performs one [`videos.list`](https://developers.google.
 
 Only the most recent changelog entry is shown here. See `CHANGELOG.md` for full history.
 
-### 2026-12-30 - Video-only RTSP input
+### Unreleased
 
-- Request only video from compatible RTSP cameras by default. Set `YTA_RTSP_VIDEO_ONLY=0` for cameras that require other tracks.
-- Check FFmpeg and FFprobe support independently and retry failed capability checks after a cooldown.
+- Add an opt-in local Tempest panel with automatic expiration and recovery, and support VAAPI H.264 encoding on compatible Linux hosts.
 
 ## Repository Layout
 
@@ -585,6 +585,8 @@ bin/youtube-autoencoder              Production FFmpeg and lifecycle supervisor
 bin/youtube-autoencoder-api          YouTube OAuth and Live Streaming API helper
 bin/youtube-autoencoder-test-pattern Temporary moving test-pattern stream
 bin/youtube-autoencoder-telemetry    Optional private video telemetry collector
+bin/yta_weather.py                   Optional weather display and UDP listener
+bin/yta_tempest.py                   Tempest observation reader
 config/youtube-autoencoder.env.example
 systemd/youtube-autoencoder@.service System service template
 systemd/youtube-autoencoder-telemetry@.service System telemetry one-shot template
