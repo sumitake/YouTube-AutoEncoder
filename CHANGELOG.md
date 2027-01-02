@@ -2,6 +2,11 @@
 
 All notable project changes are recorded here. The README shows only the most recent entry.
 
+## Unreleased
+
+- Add an optional [Tempest weather panel](docs/weather.md) for transcoding with local observations, wind, gusts, temperature and conditional rain and lightning indicators. Expired readings disappear automatically.
+- Support H.264 VAAPI upload and an explicit render device for compatible Linux hosts. Copy mode remains the default.
+
 ## 2026-12-30 - Video-only RTSP input
 
 - Request only video from compatible RTSP cameras by default. Set `YTA_RTSP_VIDEO_ONLY=0` for cameras that require other tracks.
